@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, field_validator
@@ -63,6 +64,8 @@ class Settings(BaseSettings):
     connect_timeout: float = Field(default=10.0, ge=1, le=60)
     max_retries: int = Field(default=2, ge=0, le=5)
     min_interval: float = Field(default=1.0, ge=0, le=60)
+    search_cooldown: float = Field(default=120.0, ge=1, le=86400)
+    search_budget_file: Path | None = None
     cache_ttl: float = Field(default=300.0, ge=0)
     article_cache_ttl: float = Field(default=1800.0, ge=0)
     academic_cache_ttl: float = Field(default=600.0, ge=0)

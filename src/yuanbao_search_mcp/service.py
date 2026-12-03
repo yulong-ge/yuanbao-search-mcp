@@ -22,7 +22,6 @@ from .client import (
     ArticleUnavailableError,
     HttpClient,
     TTLCache,
-    UpstreamBlockedError,
     UpstreamError,
 )
 from .config import WECHAT_USER_AGENT, Settings
@@ -114,16 +113,39 @@ class YuanbaoService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.http = HttpClient(settings)
-        self._weixin_cache: TTLCache[WeixinSearchResult] = TTLCache(settings.cache_ttl)
-        self._web_cache: TTLCache[WebSearchResult] = TTLCache(settings.cache_ttl)
+        self._search_cache: TTLCache[list[dict]] = TTLCache(settings.cache_ttl, maxsize=32)
+        self._search_lock = asyncio.Lock()
         self._article_cache: TTLCache[ArticleResult] = TTLCache(settings.article_cache_ttl)
         self._academic_cache: TTLCache[AcademicSearchResult] = TTLCache(
             settings.academic_cache_ttl
         )
-        self._card_cache: TTLCache[CardSearchResult] = TTLCache(settings.cache_ttl)
 
     async def aclose(self) -> None:
         await self.http.aclose()
+
+    async def _search_records(self, query: str, tab: str) -> list[dict]:
+        params = {"query": query}
+        if tab == "images":
+            url = "https://so.qq.com/ipics"
+        else:
+            url = "https://so.qq.com/isearch"
+            params["tab"] = tab
+        key = url + "?" + urlencode(params)
+        records = self._search_cache.get(key)
+        if records is not None:
+            return records
+        async with self._search_lock:
+            records = self._search_cache.get(key)
+            if records is None:
+                html = await self.http.get(url, params=params)
+                if tab == "images":
+                    records = parse_image_results(html)
+                elif tab == "weixin_video":
+                    records = parse_video_results(html)
+                else:
+                    records = sanitize_business_data(extract_initial_cards(html))
+                self._search_cache.set(key, records)
+            return records
 
     async def search_cards(
         self, query: str, tab: SearchTab = "all", normalize: bool = True
@@ -133,25 +155,16 @@ class YuanbaoService:
             raise ValueError("query is required")
         if tab not in ("all", "gov", "media", "weixin_article", "xueshu", "weixin_video"):
             raise ValueError("Unsupported search tab")
-        key = repr((query, tab, normalize))
-        cached = self._card_cache.get(key)
-        if cached is not None:
-            return cached
         params = {"query": query, "tab": tab}
-        html = await self.http.get("https://so.qq.com/isearch", params=params)
-        if is_blocked_page(html, require_missing="initialCards"):
-            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
-        cards = sanitize_business_data(
-            [video["raw_card"] for video in parse_video_results(html)]
-            if tab == "weixin_video" else extract_initial_cards(html)
-        )
+        records = await self._search_records(query, tab)
+        cards = [record["raw_card"] for record in records] if tab == "weixin_video" else records
         parsed = {}
         if normalize:
             for kind, parser in CARD_PARSERS.items():
                 values = parser(cards)
                 if values:
                     parsed[kind] = _concise(values)
-        result = CardSearchResult(
+        return CardSearchResult(
             query=query,
             tab=tab,
             search_url="https://so.qq.com/isearch?" + urlencode(params),
@@ -160,8 +173,6 @@ class YuanbaoService:
             cards=cards,
             parsed=parsed,
         )
-        self._card_cache.set(key, result)
-        return result
 
     async def search_structured(self, query: str, kind: str, include_raw: bool = False) -> StructuredSearchResult:
         if kind not in CARD_PARSERS:
@@ -185,10 +196,7 @@ class YuanbaoService:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         params = {"query": query}
-        html = await self.http.get("https://so.qq.com/ipics", params=params)
-        if is_blocked_page(html):
-            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
-        images = parse_image_results(html)
+        images = await self._search_records(query, "images")
         results = images[:limit]
         return MediaSearchResult(
             query=query, search_url="https://so.qq.com/ipics?" + urlencode(params),
@@ -202,10 +210,7 @@ class YuanbaoService:
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
         params = {"query": query, "tab": "weixin_video"}
-        html = await self.http.get("https://so.qq.com/isearch", params=params)
-        if is_blocked_page(html):
-            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
-        videos = parse_video_results(html)
+        videos = await self._search_records(query, "weixin_video")
         results = videos[:limit]
         return MediaSearchResult(
             query=query, search_url="https://so.qq.com/isearch?" + urlencode(params),
@@ -230,20 +235,9 @@ class YuanbaoService:
             raise ValueError("sort must be relevance or date")
         if days is not None and days < 1:
             raise ValueError("days must be >= 1")
-        cache_key = repr(("wx", query, account, limit, sort, days))
-        cached = self._weixin_cache.get(cache_key)
-        if cached is not None:
-            return cached
 
         upstream_query = " ".join(part for part in (account, query) if part)
-        html = await self.http.get(
-            "https://so.qq.com/isearch",
-            params={"query": upstream_query, "tab": "weixin_article"},
-        )
-        if is_blocked_page(html, require_missing="initialCards"):
-            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
-
-        articles = parse_weixin_cards(extract_initial_cards(html))
+        articles = parse_weixin_cards(await self._search_records(upstream_query, "weixin_article"))
         if account:
             needle = account.casefold()
             articles = [
@@ -267,7 +261,7 @@ class YuanbaoService:
         if not results:
             warnings.append("No matching WeChat articles were found.")
 
-        result = WeixinSearchResult(
+        return WeixinSearchResult(
             query=query,
             account=account,
             count=len(results),
@@ -275,8 +269,6 @@ class YuanbaoService:
             results=results,
             warnings=warnings,
         )
-        self._weixin_cache.set(cache_key, result)
-        return result
 
     async def read_article(self, url: str, max_chars: int = 20000) -> ArticleResult:
         parsed_url = urlparse(url)
@@ -351,19 +343,8 @@ class YuanbaoService:
             raise ValueError("sort must be relevance or date")
         if days is not None and days < 1:
             raise ValueError("days must be >= 1")
-        cache_key = repr(("web", query, limit, scope, sort, days, include_cards))
-        cached = self._web_cache.get(cache_key)
-        if cached is not None:
-            return cached
 
-        html = await self.http.get(
-            "https://so.qq.com/isearch",
-            params={"query": query, "tab": scope},
-        )
-        if is_blocked_page(html, require_missing="initialCards"):
-            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
-
-        cards = sanitize_business_data(extract_initial_cards(html))
+        cards = await self._search_records(query, scope)
         results, related = parse_web_cards(cards)
         warnings: list[str] = []
         if days is not None:
@@ -379,7 +360,7 @@ class YuanbaoService:
         if not results:
             warnings.append("No matching web results were found.")
 
-        result = WebSearchResult(
+        return WebSearchResult(
             query=query,
             scope=scope,  # type: ignore[arg-type]
             count=len(results),
@@ -388,8 +369,6 @@ class YuanbaoService:
             warnings=warnings,
             cards=cards if include_cards else None,
         )
-        self._web_cache.set(cache_key, result)
-        return result
 
     async def search_academic(
         self,

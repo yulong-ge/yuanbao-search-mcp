@@ -7,11 +7,18 @@ import logging
 import random
 import time
 from typing import Any, Generic, TypeVar
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlencode, urljoin, urlparse
 
 import httpx
 
 from .config import Settings
+from .search_access import (
+    SearchBudget,
+    UpstreamBlockedError,
+    UpstreamError,
+    blocked_reason,
+    retry_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,14 +26,6 @@ T = TypeVar("T")
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 5
-
-
-class UpstreamError(RuntimeError):
-    """Base class for upstream failures."""
-
-
-class UpstreamBlockedError(UpstreamError):
-    """Upstream returned a captcha or anti-crawl page."""
 
 
 class UpstreamTimeoutError(UpstreamError):
@@ -90,6 +89,7 @@ class TTLCache(Generic[T]):
 class HttpClient:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._search_budget = SearchBudget(settings.min_interval, settings.search_budget_file)
         self._limiter = RateLimiter(settings.min_interval)
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(settings.request_timeout, connect=settings.connect_timeout),
@@ -114,14 +114,18 @@ class HttpClient:
         max_bytes: int = 15_000_000,
         expected_host: str | None = None,
     ) -> str:
-        if rate_limit:
+        if rate_limit and urlparse(url).hostname != "so.qq.com":
             await self._limiter.wait()
         if expected_host is not None:
             response = await self._get_with_validated_redirects(
                 url, expected_host, params, headers
             )
         else:
-            response = await self._request("GET", url, params=params, headers=headers)
+            try:
+                response = await self._request("GET", url, params=params, headers=headers)
+            except UpstreamBlockedError as exc:
+                page_url = url + ("?" + urlencode(params) if params else "")
+                raise UpstreamBlockedError(f"{exc} Open this search in a browser: {page_url}") from exc
         if len(response.content) > max_bytes:
             raise UpstreamError(f"Response from {url} is larger than {max_bytes} bytes")
         return response.text
@@ -187,7 +191,10 @@ class HttpClient:
 
     async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         last_error: Exception | None = None
+        search_host = urlparse(url).hostname == "so.qq.com"
         for attempt in range(self._settings.max_retries + 1):
+            if search_host:
+                await self._search_budget.wait()
             try:
                 response = await self._client.request(method, url, **kwargs)
             except httpx.TimeoutException as exc:
@@ -203,6 +210,9 @@ class HttpClient:
                 await self._sleep_backoff(attempt)
                 continue
 
+            if search_host:
+                await self._check_search_access(response, method, url, kwargs.get("params") or {})
+
             if response.status_code == 429 or 500 <= response.status_code < 600:
                 if attempt >= self._settings.max_retries:
                     raise UpstreamError(f"Upstream returned HTTP {response.status_code} for {url}")
@@ -212,6 +222,25 @@ class HttpClient:
                 raise UpstreamError(f"Upstream returned HTTP {response.status_code} for {url}")
             return response
         raise UpstreamError(f"Request to {url} failed") from last_error
+
+    async def _check_search_access(
+        self, response: httpx.Response, method: str, url: str, params: dict[str, Any],
+    ) -> None:
+        retry_after = retry_seconds(response.headers.get("retry-after"))
+        pause = max(self._settings.search_cooldown, retry_after)
+        if response.status_code == 429 or (response.status_code == 503 and retry_after):
+            await self._search_budget.block(pause, f"Tencent returned HTTP {response.status_code}")
+        if method == "GET" and response.status_code < 500:
+            markers = ("initialCards",)
+            if urlparse(url).path == "/ipics":
+                markers = ("window.__INITIAL_STATE__",)
+            elif params.get("tab") == "weixin_video":
+                markers += ("card-common/card_tab_weixin_video",)
+            elif params.get("tab") == "xueshu":
+                markers += ("sessionId",)
+            reason = blocked_reason(response.text, payload_markers=markers)
+            if reason:
+                await self._search_budget.block(pause, reason)
 
     async def _sleep_backoff(self, attempt: int, retry_after: str | None = None) -> None:
         delay = 0.0

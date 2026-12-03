@@ -1,6 +1,6 @@
 [project]
 name = "yuanbao-search-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "MCP server for Tencent Yuanbao search: public data cards, WeChat, academic and media search"
 readme = "README.md"
 requires-python = ">=3.11"

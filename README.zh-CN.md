@@ -435,8 +435,10 @@ claude mcp add yuanbao-search -- uv run --directory /absolute/path/to/yuanbao-se
 | `YUANBAO_ARTICLE_MAX_CHARS` | `20000` | 文章截断默认字符数 |
 | `YUANBAO_REQUEST_TIMEOUT` | `20` | 单次请求超时时间 |
 | `YUANBAO_CONNECT_TIMEOUT` | `10` | 连接超时时间（秒） |
-| `YUANBAO_MAX_RETRIES` | `2` | 429/5xx/超时的重试次数 |
+| `YUANBAO_MAX_RETRIES` | `2` | 临时故障重试次数，搜索冷却期间停止请求 |
 | `YUANBAO_MIN_INTERVAL` | `1.0` | 限速间隔（秒） |
+| `YUANBAO_SEARCH_COOLDOWN` | `120` | 搜索受限后的本地最短暂停秒数 |
+| `YUANBAO_SEARCH_BUDGET_FILE` | 未设置 | 多个本地 MCP 进程共用的 SQLite 计时文件路径 |
 | `YUANBAO_CACHE_TTL` | `300` | 搜索缓存 TTL |
 | `YUANBAO_ARTICLE_CACHE_TTL` | `1800` | 文章缓存 TTL |
 | `YUANBAO_ACADEMIC_CACHE_TTL` | `600` | 学术搜索缓存 TTL |
@@ -454,8 +456,8 @@ claude mcp add yuanbao-search -- uv run --directory /absolute/path/to/yuanbao-se
 - 学术 AI 总结默认关闭，请求超时时会返回错误。
 - 网页搜索不支持 `site:` 或布尔运算符。
 - 需要按时间倒序时使用 `sort=date`；无日期的结果排在最后。
-- 响应会在内存中缓存：搜索 5 分钟、文章 30 分钟、学术搜索 10 分钟。相同的重复调用可能返回缓存数据。
-- 默认请求限速为每秒一次，并对 429、5xx 和超时响应进行重试。
+- 每个服务进程默认在内存里保留成功解析的搜索页 5 分钟。同一关键词、同一搜索频道切换工具、结果数量或输出格式时可以复用该页。文章和学术结果各有独立的缓存期限。
+- 公开搜索工具可以匿名使用。腾讯返回验证页或 HTTP 429 时，服务默认暂停向 `so.qq.com` 发送新请求 120 秒。如果上游在受限响应中指定更长等待时间，服务按上游时间等待。此时仍可读取有效缓存。多个本机配置使用相同的 `YUANBAO_SEARCH_BUDGET_FILE` 即可共用请求间隔和冷却时间，文件中只保存时间戳。
 
 
 ## 合规说明
@@ -469,7 +471,7 @@ claude mcp add yuanbao-search -- uv run --directory /absolute/path/to/yuanbao-se
 - **提示 `uv: command not found`** — 请从 <https://docs.astral.sh/uv/getting-started/installation/> 安装 uv。
 - **客户端中没有出现这些工具** — 检查对应的 `YUANBAO_ENABLE_*` 变量，确认同一命令可以在终端启动，然后重启客户端。
 - **图形界面客户端无法启动服务器** — GUI 应用可能不会继承 shell 的 `PATH`。请在客户端配置中使用 `uv` 的绝对路径（运行 `which uv` 查看）。
-- **出现 `Yuanbao blocked this request`** — 降低请求频率，稍后重试。内置限速为每秒一次请求。
+- **出现 `Yuanbao search temporarily paused`** — 等提示中的倒计时结束后再试，急用时可打开提示里的腾讯搜索页。浏览器和 MCP 使用各自的会话。何时再次要求验证由腾讯决定。
 - **出现 `Article is unavailable`** — 文章已被删除、受限，或需要在微信客户端中打开。请在微信中打开链接确认。
 - **学术总结过短或缺失** — 总结生成可能卡住。请增大 `summary_timeout`，或关闭 `include_summary`。查看返回的超时或解析错误。
 - **HTTP 模式无法连接** — 确认服务器已启动、端口一致，且 URL 以 `/mcp` 结尾。如果端口被占用，请换一个 `--port`。

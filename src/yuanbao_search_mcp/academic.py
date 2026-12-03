@@ -10,7 +10,6 @@ from urllib.parse import quote, urlparse
 
 from .client import (
     HttpClient,
-    UpstreamBlockedError,
     UpstreamError,
     UpstreamParseError,
     UpstreamTimeoutError,
@@ -20,7 +19,6 @@ from .parsers import (
     _FIGURE_RE,
     clean_text,
     extract_year,
-    is_blocked_page,
     truncate,
 )
 
@@ -311,8 +309,6 @@ class AcademicSession:
             ACADEMIC_PAGE,
             params={"query": self.query, "tab": "xueshu"},
         )
-        if is_blocked_page(html, require_missing="sessionId"):
-            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
         self.session_id = extract_session_id(html)
         return self.session_id
 

@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup, Tag
 from .client import ArticleUnavailableError, UpstreamParseError
 from .flight import objects, read_rows, resolve_text
 from .models import WebResult, WeixinArticle
+from .search_access import blocked_reason
 
 _HIGHLIGHT_RE = re.compile(r"[\ue40a\ue40b]")
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -24,13 +25,6 @@ _DATE_CN_RE = re.compile(r"^(\d{4})年(\d{1,2})月(\d{1,2})日")
 _FIGURE_RE = re.compile(r"<figure\b[^>]*>.*?</figure>", re.S | re.I)
 _JS_CONTENT_ATTR_RE = re.compile(r'id=["\']js_content["\']', re.I)
 
-_BLOCK_MARKERS = (
-    "环境异常",
-    "请输入验证码",
-    "访问过于频繁",
-    "操作频繁",
-    "请在微信客户端打开链接",
-)
 _ARTICLE_ERROR_MARKERS = (
     "该内容已被发布者删除",
     "此内容因违规无法查看",
@@ -204,17 +198,8 @@ def parse_weixin_cards(cards: list[dict[str, Any]]) -> list[WeixinArticle]:
 
 
 def is_blocked_page(html: str, *, require_missing: str | None = None) -> bool:
-    if "seccodeForm" in html:
-        soup = BeautifulSoup(html, "lxml")
-        form = soup.select_one("form#seccodeForm")
-        if form is not None and form.select_one("#seccodeInput") is not None:
-            for script in soup.find_all("script", src=True):
-                source = urlparse(str(script["src"]))
-                if source.hostname == "captcha.gtimg.com" and source.path == "/TCaptcha.js":
-                    return True
-    if require_missing is not None and require_missing in html:
-        return False
-    return any(marker in html for marker in _BLOCK_MARKERS)
+    markers = (require_missing,) if require_missing is not None else ()
+    return blocked_reason(html, payload_markers=markers) is not None
 
 
 def is_article_error_page(html: str) -> bool:
