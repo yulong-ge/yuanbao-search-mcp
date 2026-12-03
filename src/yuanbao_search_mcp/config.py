@@ -8,6 +8,8 @@ from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from . import __version__
+
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -30,7 +32,7 @@ class Settings(BaseSettings):
     )
 
     server_name: str = "yuanbao_search_mcp"
-    version: str = "0.1.0"
+    version: str = __version__
     transport: Literal["stdio", "streamable-http"] = "stdio"
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1, le=65535)
@@ -40,6 +42,12 @@ class Settings(BaseSettings):
     enable_article_reader: bool = True
     enable_academic_search: bool = True
     enable_web_search: bool = True
+    enable_card_search: bool = True
+    enable_weather: bool = True
+    enable_stock_quotes: bool = True
+    enable_exchange_rate: bool = True
+    enable_image_search: bool = True
+    enable_video_search: bool = True
 
     weixin_default_limit: int = Field(default=20, ge=1, le=28)
     weixin_max_results: int = Field(default=28, ge=1, le=28)
@@ -79,7 +87,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     parser.add_argument("--log-level")
-    parser.add_argument("--version", action="version", version="yuanbao-search-mcp 0.1.0")
+    parser.add_argument("--version", action="version", version=f"yuanbao-search-mcp {__version__}")
     return parser.parse_args(argv)
 
 

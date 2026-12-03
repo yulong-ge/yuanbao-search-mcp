@@ -51,6 +51,21 @@ async def test_search_web(settings) -> None:
 
 
 @respx.mock
+async def test_search_web_preserves_unknown_cards_and_extra_fields(settings) -> None:
+    extra = {"data": {"cardName": "new/provider-card", "vm": {"nested": [1, {"new": True}]}}, "metadata": {"rank": 1}}
+    cards = [*CARDS, extra]
+    respx.get("https://so.qq.com/isearch").mock(
+        return_value=httpx.Response(200, text=rsc_html(cards))
+    )
+    service = YuanbaoService(settings)
+    try:
+        result = await service.search_web("自进化", limit=1, include_cards=True)
+        assert result.model_dump().get("cards") == cards
+    finally:
+        await service.aclose()
+
+
+@respx.mock
 async def test_search_web_date_filter_keeps_unknown(settings) -> None:
     from datetime import date
 

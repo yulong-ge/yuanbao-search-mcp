@@ -62,7 +62,7 @@ async def test_search_academic(settings, academic_search_html) -> None:
 
 
 @respx.mock
-async def test_search_academic_partial_when_sup_fails(settings, academic_search_html) -> None:
+async def test_search_academic_raises_when_core_papers_fail(settings, academic_search_html) -> None:
     subq = _load("academic_subq.json")
 
     respx.get(url__regex=r"https://so\.qq\.com/isearch\?.*tab=xueshu").mock(
@@ -77,10 +77,8 @@ async def test_search_academic_partial_when_sup_fails(settings, academic_search_
 
     service = YuanbaoService(settings)
     try:
-        result = await service.search_academic("大模型推理", limit=5)
-        assert result.core_papers == []
-        assert len(result.sub_questions) == 8
-        assert result.warnings
+        with pytest.raises(UpstreamError, match="HTTP 500"):
+            await service.search_academic("大模型推理", limit=5)
     finally:
         await service.aclose()
 
@@ -204,11 +202,9 @@ async def test_search_academic_summary_timeout(settings, academic_search_html) -
 
     service = YuanbaoService(settings)
     try:
-        result = await service.search_academic(
-            "大模型推理", limit=5, include_summary=True, summary_timeout=0.3
-        )
-        assert result.summary
-        assert result.summary_truncated is True
-        assert any("summary" in warning.lower() for warning in result.warnings)
+        with pytest.raises(UpstreamError):
+            await service.search_academic(
+                "大模型推理", limit=5, include_summary=True, summary_timeout=0.3
+            )
     finally:
         await service.aclose()

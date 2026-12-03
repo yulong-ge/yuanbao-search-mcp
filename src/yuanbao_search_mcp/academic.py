@@ -43,6 +43,7 @@ def extract_session_id(html: str) -> str:
 
 
 def _check_payload(payload: dict[str, Any]) -> None:
+    _mapping(payload, "response")
     code = payload.get("code")
     if code not in (None, 0):
         raise UpstreamError(f"Academic API error {code}: {payload.get('msg') or 'unknown'}")
@@ -114,83 +115,144 @@ def _sub_question_year(doc: dict[str, Any]) -> str | None:
     return extract_year(publication_date if isinstance(publication_date, str) else None)
 
 
+def _mapping(value: Any, path: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise UpstreamParseError(f"Academic {path} must be an object")
+    return value
+
+
+def _required_list(parent: dict[str, Any], key: str, path: str) -> list[Any]:
+    if key not in parent or not isinstance(parent[key], list):
+        raise UpstreamParseError(f"Academic {path}.{key} must be a list")
+    return parent[key]
+
+
+def _data(payload: dict[str, Any]) -> dict[str, Any]:
+    return _mapping(_mapping(payload, "response").get("data"), "data")
+
+
+def _optional_text(value: Any, path: str) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise UpstreamParseError(f"Academic {path} must be a string or null")
+    return clean_text(value)
+
+
+def _required_text(value: Any, path: str) -> str:
+    text = _optional_text(value, path)
+    if not text:
+        raise UpstreamParseError(f"Academic {path} must be a non-empty string")
+    return text
+
+
+def _optional_integer(value: Any, path: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise UpstreamParseError(f"Academic {path} must be an integer")
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise UpstreamParseError(f"Academic {path} must be an integer") from exc
+
+
 def parse_sup(payload: dict[str, Any]) -> list[AcademicPaper]:
-    items = ((payload.get("data") or {}).get("sup_list")) or []
+    items = _required_list(_data(payload), "sup_list", "data")
     papers: list[AcademicPaper] = []
     seen: set[str] = set()
-    for item in items:
-        title = clean_text(item.get("title"))
-        if not title:
-            continue
-        key = title.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        authors = item.get("authors") or []
+    for index, value in enumerate(items):
+        path = f"data.sup_list[{index}]"
+        item = _mapping(value, path)
+        title = _required_text(item.get("title"), f"{path}.title")
+        url = _required_text(item.get("url"), f"{path}.url")
+        authors = item.get("authors")
+        if authors is None:
+            authors = []
         if isinstance(authors, str):
             authors = [authors]
-        authors = [author for author in (clean_text(value) for value in authors) if author]
+        if not isinstance(authors, list):
+            raise UpstreamParseError(f"Academic {path}.authors must be a list or string")
+        authors = [
+            _required_text(author, f"{path}.authors[{number}]")
+            for number, author in enumerate(authors)
+        ]
 
         evidence: list[AcademicEvidence] = []
-        for entry in (item.get("evidences") or [])[:2]:
-            quote = clean_text(entry.get("quote"))
-            if not quote:
-                continue
+        entries = item.get("evidences", [])
+        if not isinstance(entries, list):
+            raise UpstreamParseError(f"Academic {path}.evidences must be a list")
+        for number, value in enumerate(entries):
+            entry_path = f"{path}.evidences[{number}]"
+            entry = _mapping(value, entry_path)
+            quote = _required_text(entry.get("quote"), f"{entry_path}.quote")
+            quote_number = _optional_integer(
+                entry.get("quote_number"), f"{entry_path}.quote_number"
+            )
+            if quote_number is None:
+                raise UpstreamParseError(f"Academic {entry_path}.quote_number is required")
             evidence.append(
                 AcademicEvidence(
-                    quote_number=int(entry.get("quote_number") or len(evidence) + 1),
+                    quote_number=quote_number,
                     quote=truncate(quote, 300)[0] or "",
                 )
             )
 
-        abstract, abstract_truncated = truncate(clean_text(item.get("abstract")), 1200)
-        papers.append(
-            AcademicPaper(
-                citation_id=int(item["id"]) if item.get("id") is not None else None,
-                title=title,
-                authors=authors,
-                venue=clean_text(item.get("journal_name")),
-                year=extract_year(item.get("publication_date")),
-                cited_by=int(item["cited_by_count"])
-                if item.get("cited_by_count") is not None
-                else None,
-                url=item.get("url") if isinstance(item.get("url"), str) else None,
-                abstract=abstract,
-                abstract_truncated=abstract_truncated,
-                evidence=evidence,
-            )
+        abstract, abstract_truncated = truncate(
+            _optional_text(item.get("abstract"), f"{path}.abstract"), 1200
         )
+        paper = AcademicPaper(
+            citation_id=_optional_integer(item.get("id"), f"{path}.id"),
+            title=title,
+            authors=authors,
+            venue=_optional_text(item.get("journal_name"), f"{path}.journal_name"),
+            year=extract_year(
+                _optional_text(item.get("publication_date"), f"{path}.publication_date")
+            ),
+            cited_by=_optional_integer(item.get("cited_by_count"), f"{path}.cited_by_count"),
+            url=url,
+            abstract=abstract,
+            abstract_truncated=abstract_truncated,
+            evidence=evidence[:2],
+        )
+        key = title.casefold()
+        if key not in seen:
+            seen.add(key)
+            papers.append(paper)
     return papers
 
 
 def parse_sub_questions(payload: dict[str, Any]) -> list[AcademicSubQuestion]:
-    items = ((payload.get("data") or {}).get("sub_queries")) or []
+    items = _required_list(_data(payload), "sub_queries", "data")
     result: list[AcademicSubQuestion] = []
-    for item in items:
-        question = clean_text(item.get("display_title") or item.get("query"))
+    for index, value in enumerate(items):
+        path = f"data.sub_queries[{index}]"
+        item = _mapping(value, path)
+        display_title = _optional_text(item.get("display_title"), f"{path}.display_title")
+        query = _optional_text(item.get("query"), f"{path}.query")
+        question = display_title or query
         if not question:
-            continue
+            raise UpstreamParseError(f"Academic {path} requires display_title or query")
         papers: list[AcademicDoc] = []
         seen: set[str] = set()
-        for doc in item.get("docs") or []:
-            title = clean_text(doc.get("title"))
-            if not title:
-                continue
-            raw_url = doc.get("url")
-            url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
-            if url is None:
-                continue
+        for number, value in enumerate(_required_list(item, "docs", path)):
+            doc_path = f"{path}.docs[{number}]"
+            doc = _mapping(value, doc_path)
+            title = _required_text(doc.get("title"), f"{doc_path}.title")
+            url = _required_text(doc.get("url"), f"{doc_path}.url")
+            short = _optional_text(doc.get("abstract_short"), f"{doc_path}.abstract_short")
+            full = _optional_text(doc.get("abstract"), f"{doc_path}.abstract")
+            venue = _optional_text(doc.get("journal_name"), f"{doc_path}.journal_name")
+            show_name = _optional_text(doc.get("show_name"), f"{doc_path}.show_name")
+            _optional_text(doc.get("publication_date"), f"{doc_path}.publication_date")
+            _optional_integer(doc.get("year"), f"{doc_path}.year")
             keys = _dedupe_keys(title, url)
             if keys & seen:
                 continue
             seen.update(keys)
-            abstract, _ = truncate(
-                clean_text(doc.get("abstract_short") or doc.get("abstract")), 300
-            )
+            abstract, _ = truncate(short or full, 300)
             papers.append(
                 AcademicDoc(
                     title=title,
-                    venue=clean_text(doc.get("journal_name")) or clean_text(doc.get("show_name")),
+                    venue=venue or show_name,
                     year=_sub_question_year(doc),
                     url=url,
                     abstract_short=abstract,
@@ -201,17 +263,28 @@ def parse_sub_questions(payload: dict[str, Any]) -> list[AcademicSubQuestion]:
 
 
 def parse_summary_frame(payload: dict[str, Any]) -> tuple[str, int | None, bool]:
-    data = payload.get("data") or {}
-    steps = data.get("steps") or []
-    text = "\n".join(
-        step.get("step_text", "")
-        for step in steps
-        if isinstance(step, dict) and step.get("step_text")
-    )
+    data = _data(payload)
+    steps = _required_list(data, "steps", "data")
+    texts = []
+    for index, value in enumerate(steps):
+        step = _mapping(value, f"data.steps[{index}]")
+        if not isinstance(step.get("step_text"), str):
+            raise UpstreamParseError(f"Academic data.steps[{index}].step_text must be a string")
+        if step["step_text"]:
+            texts.append(step["step_text"])
+    text = "\n".join(texts)
+    reason = data.get("finish_reason", "")
+    if reason not in ("", "stop"):
+        raise UpstreamParseError("Academic data.finish_reason is not a recognized summary state")
     next_frame = data.get("next_frame_id")
-    if isinstance(next_frame, bool) or not isinstance(next_frame, int):
-        next_frame = None
-    finished = bool(data.get("finish_reason")) or next_frame is None or next_frame <= 0
+    if "next_frame_id" in data:
+        if type(next_frame) is not int or next_frame < -1:
+            raise UpstreamParseError(
+                "Academic data.next_frame_id must be -1, 0, or a positive integer"
+            )
+    elif reason != "stop":
+        raise UpstreamParseError("Academic summary has neither next_frame_id nor an explicit stop")
+    finished = reason == "stop" or next_frame in (-1, 0)
     return text, next_frame, finished
 
 
@@ -221,6 +294,9 @@ class AcademicSession:
         self.query = query
         self.session_id = ""
         self.page_url = f"{ACADEMIC_PAGE}?query={quote(query)}&tab=xueshu"
+        self.raw_sup: dict[str, Any] | None = None
+        self.raw_sub_questions: dict[str, Any] | None = None
+        self.raw_summary_frames: list[dict[str, Any]] = []
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -252,7 +328,9 @@ class AcademicSession:
             headers=self._headers(),
         )
         _check_payload(payload)
-        return parse_sub_questions(payload)
+        result = parse_sub_questions(payload)
+        self.raw_sub_questions = payload
+        return result
 
     async def fetch_sup(self) -> list[AcademicPaper]:
         payload = await self._client.post_json(
@@ -262,7 +340,9 @@ class AcademicSession:
             timeout=60.0,
         )
         _check_payload(payload)
-        return parse_sup(payload)
+        result = parse_sup(payload)
+        self.raw_sup = payload
+        return result
 
     async def fetch_summary(
         self,
@@ -272,7 +352,6 @@ class AcademicSession:
         deadline = time.monotonic() + timeout
         frame = 0
         chunks: list[str] = []
-        truncated = False
         figures_omitted = False
 
         while time.monotonic() < deadline:
@@ -288,12 +367,13 @@ class AcademicSession:
                     ),
                     timeout=remaining,
                 )
-                _check_payload(payload)
-            except (UpstreamTimeoutError, TimeoutError, UpstreamError):
-                truncated = True
-                break
-
+            except TimeoutError as exc:
+                raise UpstreamTimeoutError(
+                    f"Academic summary timed out after {timeout:g}s at frame {frame}"
+                ) from exc
+            _check_payload(payload)
             text, next_frame, finished = parse_summary_frame(payload)
+            self.raw_summary_frames.append(payload)
             if text:
                 if _FIGURE_RE.search(text):
                     figures_omitted = True
@@ -303,15 +383,18 @@ class AcademicSession:
             if finished:
                 break
             if next_frame is None or next_frame <= frame:
-                truncated = True
-                break
+                raise UpstreamParseError(
+                    f"Academic summary frame did not advance: requested {frame}, next {next_frame}"
+                )
             frame = next_frame
             if poll_interval > 0:
                 sleep_for = max(0.0, min(poll_interval, deadline - time.monotonic()))
                 if sleep_for > 0:
                     await asyncio.sleep(sleep_for)
         else:
-            truncated = True
+            raise UpstreamTimeoutError(
+                f"Academic summary timed out after {timeout:g}s at frame {frame}"
+            )
 
         summary = "\n\n".join(chunks)
-        return summary, truncated, len(summary), figures_omitted
+        return summary, False, len(summary), figures_omitted

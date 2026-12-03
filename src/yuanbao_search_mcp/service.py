@@ -4,9 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from .academic import AcademicSession
+from .cards import (
+    card_type,
+    parse_calculator_cards,
+    parse_encyclopedia_cards,
+    parse_exchange_rate_cards,
+    parse_market_cards,
+    parse_oil_cards,
+    parse_stock_cards,
+    parse_weather_cards,
+    sanitize_business_data,
+)
 from .client import (
     ArticleUnavailableError,
     HttpClient,
@@ -15,10 +26,14 @@ from .client import (
     UpstreamError,
 )
 from .config import WECHAT_USER_AGENT, Settings
+from .media import parse_image_results, parse_video_results
 from .models import (
-    AcademicPaper,
     AcademicSearchResult,
     ArticleResult,
+    CardSearchResult,
+    MediaSearchResult,
+    SearchTab,
+    StructuredSearchResult,
     WebResult,
     WebSearchResult,
     WeixinArticle,
@@ -35,6 +50,22 @@ from .parsers import (
     parse_weixin_article,
     parse_weixin_cards,
 )
+
+CARD_PARSERS = {
+    "weather": parse_weather_cards,
+    "stock": parse_stock_cards,
+    "exchange_rate": parse_exchange_rate_cards,
+    "market": parse_market_cards,
+    "oil": parse_oil_cards,
+    "calculator": parse_calculator_cards,
+    "encyclopedia": parse_encyclopedia_cards,
+}
+
+# The raw view retains complete cards; leave duplicate payloads and chart series out
+# of the default tool response so ordinary quotes fit an agent's context window.
+def _concise(rows: list[dict]) -> list[dict]:
+    bulky = {"raw_card", "raw_quote", "raw_item", "charts"}
+    return [{key: value for key, value in row.items() if key not in bulky} for row in rows]
 
 
 def filter_by_days(
@@ -89,9 +120,97 @@ class YuanbaoService:
         self._academic_cache: TTLCache[AcademicSearchResult] = TTLCache(
             settings.academic_cache_ttl
         )
+        self._card_cache: TTLCache[CardSearchResult] = TTLCache(settings.cache_ttl)
 
     async def aclose(self) -> None:
         await self.http.aclose()
+
+    async def search_cards(
+        self, query: str, tab: SearchTab = "all", normalize: bool = True
+    ) -> CardSearchResult:
+        query = query.strip()
+        if not query:
+            raise ValueError("query is required")
+        if tab not in ("all", "gov", "media", "weixin_article", "xueshu", "weixin_video"):
+            raise ValueError("Unsupported search tab")
+        key = repr((query, tab, normalize))
+        cached = self._card_cache.get(key)
+        if cached is not None:
+            return cached
+        params = {"query": query, "tab": tab}
+        html = await self.http.get("https://so.qq.com/isearch", params=params)
+        if is_blocked_page(html, require_missing="initialCards"):
+            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
+        cards = sanitize_business_data(
+            [video["raw_card"] for video in parse_video_results(html)]
+            if tab == "weixin_video" else extract_initial_cards(html)
+        )
+        parsed = {}
+        if normalize:
+            for kind, parser in CARD_PARSERS.items():
+                values = parser(cards)
+                if values:
+                    parsed[kind] = _concise(values)
+        result = CardSearchResult(
+            query=query,
+            tab=tab,
+            search_url="https://so.qq.com/isearch?" + urlencode(params),
+            count=len(cards),
+            card_types=[card_type(card) for card in cards],
+            cards=cards,
+            parsed=parsed,
+        )
+        self._card_cache.set(key, result)
+        return result
+
+    async def search_structured(self, query: str, kind: str, include_raw: bool = False) -> StructuredSearchResult:
+        if kind not in CARD_PARSERS:
+            raise ValueError(f"Unsupported structured data kind: {kind}")
+        page = await self.search_cards(query, normalize=False)
+        results = CARD_PARSERS[kind](page.cards)
+        if not results:
+            raise UpstreamError(
+                f"Yuanbao returned no {kind} data card for query {page.query!r}; "
+                "ordinary web results are not structured data"
+            )
+        return StructuredSearchResult(
+            query=page.query, kind=kind, search_url=page.search_url,
+            count=len(results), results=results if include_raw else _concise(results),
+        )
+
+    async def search_images(self, query: str, limit: int = 20, include_raw: bool = False) -> MediaSearchResult:
+        query = query.strip()
+        if not query:
+            raise ValueError("query is required")
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        params = {"query": query}
+        html = await self.http.get("https://so.qq.com/ipics", params=params)
+        if is_blocked_page(html):
+            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
+        images = parse_image_results(html)
+        results = images[:limit]
+        return MediaSearchResult(
+            query=query, search_url="https://so.qq.com/ipics?" + urlencode(params),
+            count=len(results), total_available=len(images), results=results if include_raw else _concise(results),
+        )
+
+    async def search_videos(self, query: str, limit: int = 20, include_raw: bool = False) -> MediaSearchResult:
+        query = query.strip()
+        if not query:
+            raise ValueError("query is required")
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        params = {"query": query, "tab": "weixin_video"}
+        html = await self.http.get("https://so.qq.com/isearch", params=params)
+        if is_blocked_page(html):
+            raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
+        videos = parse_video_results(html)
+        results = videos[:limit]
+        return MediaSearchResult(
+            query=query, search_url="https://so.qq.com/isearch?" + urlencode(params),
+            count=len(results), total_available=len(videos), results=results if include_raw else _concise(results),
+        )
 
     async def search_weixin(
         self,
@@ -219,6 +338,7 @@ class YuanbaoService:
         scope: str = "all",
         sort: str = "relevance",
         days: int | None = None,
+        include_cards: bool = False,
     ) -> WebSearchResult:
         query = (query or "").strip()
         if not query:
@@ -231,7 +351,7 @@ class YuanbaoService:
             raise ValueError("sort must be relevance or date")
         if days is not None and days < 1:
             raise ValueError("days must be >= 1")
-        cache_key = repr(("web", query, limit, scope, sort, days))
+        cache_key = repr(("web", query, limit, scope, sort, days, include_cards))
         cached = self._web_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -243,7 +363,8 @@ class YuanbaoService:
         if is_blocked_page(html, require_missing="initialCards"):
             raise UpstreamBlockedError("Yuanbao returned an anti-crawl page")
 
-        results, related = parse_web_cards(extract_initial_cards(html))
+        cards = sanitize_business_data(extract_initial_cards(html))
+        results, related = parse_web_cards(cards)
         warnings: list[str] = []
         if days is not None:
             results, undated = filter_by_days(results, days)
@@ -265,6 +386,7 @@ class YuanbaoService:
             results=results,
             related_queries=related,
             warnings=warnings,
+            cards=cards if include_cards else None,
         )
         self._web_cache.set(cache_key, result)
         return result
@@ -276,6 +398,7 @@ class YuanbaoService:
         include_summary: bool = False,
         summary_timeout: float = 45.0,
         include_subquestions: bool = True,
+        include_raw: bool = False,
     ) -> AcademicSearchResult:
         query = (query or "").strip()
         if not query:
@@ -291,6 +414,7 @@ class YuanbaoService:
                 include_summary,
                 summary_timeout,
                 include_subquestions,
+                include_raw,
             )
         )
         cached = self._academic_cache.get(cache_key)
@@ -308,76 +432,42 @@ class YuanbaoService:
         )
         summary_task: asyncio.Task[tuple[str, bool, int, bool]] | None = None
         try:
-            # Wait for get_sup to start the academic generation before polling summary frames.
-            sup_result = (await asyncio.gather(sup_task, return_exceptions=True))[0]
-
+            core_papers = (await sup_task)[:limit]
             summary_task = (
                 asyncio.create_task(session.fetch_summary(summary_timeout))
-                if include_summary
-                else None
+                if include_summary else None
             )
-
             pending = [task for task in (subq_task, summary_task) if task is not None]
-            pending_results = await asyncio.gather(*pending, return_exceptions=True)
-
-            core_papers: list[AcademicPaper] = []
-            sub_questions = []
+            if pending:
+                await asyncio.gather(*pending)
+            sub_questions = subq_task.result() if subq_task is not None else []
             summary = None
-            summary_truncated = False
             summary_chars = 0
             warnings: list[str] = []
-
-            sup_failed = isinstance(sup_result, Exception)
-            subq_failed = subq_task is not None and isinstance(pending_results[0], Exception)
-
-            if sup_failed:
-                warnings.append(f"Core papers could not be loaded: {sup_result}")
-            else:
-                core_papers = sup_result[:limit]
-
-            index = 0
-            if subq_task is not None:
-                if subq_failed:
-                    warnings.append(f"Sub-questions could not be loaded: {pending_results[index]}")
-                else:
-                    sub_questions = pending_results[index]
-                index += 1
-
-            figures_omitted = False
             if summary_task is not None:
-                if isinstance(pending_results[index], Exception):
-                    warnings.append(f"AI summary failed: {pending_results[index]}")
-                else:
-                    (
-                        summary,
-                        summary_truncated,
-                        summary_chars,
-                        figures_omitted,
-                    ) = pending_results[index]
-                    if figures_omitted:
-                        warnings.append("Summary figure placeholders were omitted.")
-
-            if summary_truncated:
-                warnings.append("AI summary was truncated; partial summary returned.")
-
-            if sup_failed and (subq_task is None or subq_failed):
-                message = (
-                    "Academic search failed for both papers and sub-questions"
-                    if subq_task is not None
-                    else "Academic search failed"
-                )
-                raise UpstreamError(message)
+                summary, truncated, summary_chars, figures_omitted = summary_task.result()
+                if truncated:
+                    raise UpstreamError("Academic summary did not complete")
+                if figures_omitted:
+                    warnings.append("Summary figure placeholders were omitted; request include_raw for source frames.")
             if not core_papers and not sub_questions:
                 warnings.append("Academic search returned no results.")
-
+            raw = None
+            if include_raw:
+                raw = sanitize_business_data({
+                    "core_papers": session.raw_sup,
+                    "sub_questions": session.raw_sub_questions,
+                    "summary_frames": session.raw_summary_frames,
+                })
             result = AcademicSearchResult(
                 query=query,
                 core_papers=core_papers,
                 sub_questions=sub_questions,
                 summary=summary,
-                summary_truncated=summary_truncated,
+                summary_truncated=False,
                 summary_char_count=summary_chars,
                 warnings=warnings,
+                source_data=raw,
             )
             self._academic_cache.set(cache_key, result)
             return result

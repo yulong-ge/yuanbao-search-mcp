@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup, Tag
 
 from .client import ArticleUnavailableError, UpstreamParseError
+from .flight import objects, read_rows, resolve_text
 from .models import WebResult, WeixinArticle
 
 _HIGHLIGHT_RE = re.compile(r"[\ue40a\ue40b]")
@@ -105,8 +106,8 @@ def extract_next_payload(html: str) -> str:
     for chunk in chunks:
         try:
             parts.append(json.loads(chunk))
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            raise UpstreamParseError("Invalid search page data chunk") from exc
     return "".join(parts)
 
 
@@ -137,13 +138,19 @@ def _extract_json_object(text: str, start: int) -> dict[str, Any]:
 
 def extract_initial_cards(html: str) -> list[dict[str, Any]]:
     payload = extract_next_payload(html)
+    if re.match(r"[0-9a-f]*:", payload):
+        models, strings = read_rows(payload)
+        for node in objects(models):
+            if "initialCards" in node:
+                return resolve_text(_card_list(node["initialCards"]), strings)
+        raise UpstreamParseError("Required initialCards payload was not found")
     marker = '{"initialCards":'
     start = payload.find(marker)
     if start < 0:
         marker = '\\"initialCards\\":'
         start = payload.find(marker)
         if start < 0:
-            return []
+            raise UpstreamParseError("Required initialCards payload was not found")
         payload = payload.replace('\\"', '"').replace("\\\\", "\\")
         start = payload.find('{"initialCards":')
         if start < 0:
@@ -152,10 +159,15 @@ def extract_initial_cards(html: str) -> list[dict[str, Any]]:
         data = _extract_json_object(payload, start)
     except (json.JSONDecodeError, UpstreamParseError) as exc:
         raise UpstreamParseError("Could not parse initialCards payload") from exc
-    cards = data.get("initialCards")
+    return _card_list(data.get("initialCards"))
+
+
+def _card_list(cards: Any) -> list[dict[str, Any]]:
     if not isinstance(cards, list):
         raise UpstreamParseError("initialCards is not a list")
-    return [card for card in cards if isinstance(card, dict)]
+    if any(not isinstance(card, dict) for card in cards):
+        raise UpstreamParseError("initialCards contains a non-object card")
+    return cards
 
 
 def parse_weixin_cards(cards: list[dict[str, Any]]) -> list[WeixinArticle]:
@@ -192,6 +204,14 @@ def parse_weixin_cards(cards: list[dict[str, Any]]) -> list[WeixinArticle]:
 
 
 def is_blocked_page(html: str, *, require_missing: str | None = None) -> bool:
+    if "seccodeForm" in html:
+        soup = BeautifulSoup(html, "lxml")
+        form = soup.select_one("form#seccodeForm")
+        if form is not None and form.select_one("#seccodeInput") is not None:
+            for script in soup.find_all("script", src=True):
+                source = urlparse(str(script["src"]))
+                if source.hostname == "captcha.gtimg.com" and source.path == "/TCaptcha.js":
+                    return True
     if require_missing is not None and require_missing in html:
         return False
     return any(marker in html for marker in _BLOCK_MARKERS)

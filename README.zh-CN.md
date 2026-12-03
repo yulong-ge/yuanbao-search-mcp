@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-腾讯元宝搜索 MCP 服务：微信公众号文章搜索、学术搜索和通用网页搜索。
+这个 fork 通过模型上下文协议（MCP）把元宝公开搜索页的数据提供给 Hermes 等客户端。
 
 ## 为什么需要这个项目
 
@@ -16,8 +16,19 @@
 | `yuanbao_read_weixin_article` | 读取微信公众号文章的标题和正文 |
 | `yuanbao_search_academic` | 搜索核心论文、子问题，可选生成 AI 总结 |
 | `yuanbao_search_web` | 搜索全部 / 政府 / 主流媒体结果 |
+| `yuanbao_search_cards` | 读取返回页面的所有卡片，保留没有专用解析器的类型 |
+| `yuanbao_search_structured` | 按类别读取天气、股票、汇率、贵金属、油价、计算器表达式或百科 |
+| `yuanbao_get_weather` | 天气实况、逐时逐日预报、预警和更新时间 |
+| `yuanbao_get_stock_quotes` | 按上市市场分别返回代码、报价和数据时间 |
+| `yuanbao_get_exchange_rate` | 货币对、汇率、来源和更新时间 |
+| `yuanbao_search_images` | 原图、缩略图、来源页面和尺寸 |
+| `yuanbao_search_videos` | 视频号公开结果、来源链接、作者和时长 |
 
-四个工具均为只读、返回结构化结果，并同时支持 stdio 和 Streamable HTTP。
+11 个工具均为只读、返回结构化结果，并同时支持 stdio 和 Streamable HTTP。
+
+试用时可以直接问「用元宝查腾讯股票，把港股和美股分开，附上报价时间」。天气与行情是搜索页快照。股票的数量单位“股”不能用来推断报价币种。
+
+专用卡片、图片与视频工具默认返回精简字段，`include_raw=true` 可取完整业务记录。`yuanbao_search_cards` 始终提供本页的卡片，`normalize=false` 只返回原始业务视图。网页搜索可用 `include_cards=true` 获取同一页卡片。验证码、数据结构变化和专用卡缺失都会报错。地图导航、个人微信读书和 ima 笔记需要另外接入对应服务。
 
 ## 如何调用工具
 
@@ -105,12 +116,12 @@
 
 ## 安装
 
-需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。请将 `<your-repo-url>` 替换为本仓库的克隆地址。
+需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。
 
 ```bash
-git clone <your-repo-url> yuanbao-search-mcp
+git clone https://github.com/yulong-ge/yuanbao-search-mcp.git yuanbao-search-mcp
 cd yuanbao-search-mcp
-uv sync
+uv sync --frozen
 ```
 
 ### pip / pipx 备用安装方式
@@ -361,7 +372,7 @@ claude mcp add yuanbao-search -- uv run --directory /absolute/path/to/yuanbao-se
 }
 ```
 
-核心论文摘要上限为 1,200 字符，子问题论文摘要上限为 300 字符。每篇核心论文最多附带两条证据引文（每条 300 字符）。AI 总结默认关闭，实时生成，可能只返回部分内容：超时时会返回已有内容，并设置 `summary_truncated=true` 和一条警告。总结中的引用标记 `[n,m]` 分别对应 `core_papers[].citation_id` 和 `evidence[].quote_number`。如果核心论文获取失败但子问题成功，结果会部分返回并附带警告；如果两者都失败，工具返回错误。
+核心论文摘要上限为 1,200 字符，子问题论文摘要上限为 300 字符。每篇核心论文最多附带两条证据引文（每条 300 字符）。AI 总结默认关闭。请求的论文、子问题或总结失败时，工具会报错。`include_raw=true` 保留已请求的原始论文、子问题和总结帧，包含精简视图未展示的字段。
 
 ### `yuanbao_search_web`
 
@@ -440,13 +451,12 @@ claude mcp add yuanbao-search -- uv run --directory /absolute/path/to/yuanbao-se
 - 公众号账号过滤使用大小写不敏感的“包含”匹配和本地后置过滤，无法保证返回某个账号的全部文章。
 - `days` 是本地过滤；无日期的结果会保留，并标记 `date_unknown=true`。
 - 公众号文章阅读仅支持 `mp.weixin.qq.com` URL。
-- 学术 AI 总结默认关闭，且可能只返回部分内容。
+- 学术 AI 总结默认关闭，请求超时时会返回错误。
 - 网页搜索不支持 `site:` 或布尔运算符。
 - 需要按时间倒序时使用 `sort=date`；无日期的结果排在最后。
 - 响应会在内存中缓存：搜索 5 分钟、文章 30 分钟、学术搜索 10 分钟。相同的重复调用可能返回缓存数据。
 - 默认请求限速为每秒一次，并对 429、5xx 和超时响应进行重试。
 
-v0.1.0 不包含：AI 模式问答、视频搜索、图片搜索、阅读数/点赞/评论、学术图表或思维导图，以及历史记录、收藏等需要登录的功能。
 
 ## 合规说明
 
@@ -459,16 +469,16 @@ v0.1.0 不包含：AI 模式问答、视频搜索、图片搜索、阅读数/点
 - **提示 `uv: command not found`** — 请从 <https://docs.astral.sh/uv/getting-started/installation/> 安装 uv。
 - **客户端中没有出现这些工具** — 检查对应的 `YUANBAO_ENABLE_*` 变量，确认同一命令可以在终端启动，然后重启客户端。
 - **图形界面客户端无法启动服务器** — GUI 应用可能不会继承 shell 的 `PATH`。请在客户端配置中使用 `uv` 的绝对路径（运行 `which uv` 查看）。
-- **出现 `Yuanbao blocked this request`** — 降低请求频率、稍后重试，或通过 `YUANBAO_PROXY` 走代理。内置限速为每秒一次请求。
+- **出现 `Yuanbao blocked this request`** — 降低请求频率，稍后重试。内置限速为每秒一次请求。
 - **出现 `Article is unavailable`** — 文章已被删除、受限，或需要在微信客户端中打开。请在微信中打开链接确认。
-- **学术总结过短或缺失** — 总结生成可能卡住。请增大 `summary_timeout`，或关闭 `include_summary`。检查 `warnings` 和 `summary_truncated`。
+- **学术总结过短或缺失** — 总结生成可能卡住。请增大 `summary_timeout`，或关闭 `include_summary`。查看返回的超时或解析错误。
 - **HTTP 模式无法连接** — 确认服务器已启动、端口一致，且 URL 以 `/mcp` 结尾。如果端口被占用，请换一个 `--port`。
 - **需要更多日志** — 设置 `YUANBAO_LOG_LEVEL=DEBUG`。日志输出到 stderr，不会破坏 stdio MCP 通信。
 
 ## 开发
 
 ```bash
-uv sync
+uv sync --frozen
 uv run ruff check .
 uv run pytest -q
 uv run python scripts/smoke_test.py

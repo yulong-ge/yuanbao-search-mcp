@@ -14,7 +14,7 @@ from yuanbao_search_mcp.academic import (
     parse_summary_frame,
     parse_sup,
 )
-from yuanbao_search_mcp.client import UpstreamError, UpstreamParseError
+from yuanbao_search_mcp.client import UpstreamError, UpstreamParseError, UpstreamTimeoutError
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -71,6 +71,7 @@ def test_parse_sup_truncates_abstract_and_evidence() -> None:
                 {
                     "id": 1,
                     "title": "Long Paper",
+                    "url": "https://example.com/long",
                     "authors": ["A. Author"],
                     "abstract": "A" * 1300,
                     "evidences": [{"quote_number": 1, "quote": "Q" * 400}],
@@ -253,7 +254,7 @@ def test_parse_sub_questions_dedupes_publisher_dois() -> None:
     assert papers[0].title == "Full DOI"
 
 
-def test_parse_sub_questions_skips_url_less_docs() -> None:
+def test_parse_sub_questions_rejects_url_less_docs() -> None:
     payload = {
         "data": {
             "sub_queries": [
@@ -267,9 +268,8 @@ def test_parse_sub_questions_skips_url_less_docs() -> None:
             ]
         }
     }
-    papers = parse_sub_questions(payload)[0].papers
-    assert len(papers) == 1
-    assert papers[0].url == "https://example.com/paper"
+    with pytest.raises(UpstreamParseError, match="url"):
+        parse_sub_questions(payload)
 
 
 def test_parse_sub_questions_truncates_abstract_short() -> None:
@@ -340,11 +340,8 @@ def test_parse_summary_frame_finish_conditions() -> None:
     assert next_frame == 0
     assert finished is True
 
-    _, next_frame, finished = parse_summary_frame(
-        {"data": {"steps": [], "next_frame_id": True, "finish_reason": ""}}
-    )
-    assert next_frame is None
-    assert finished is True
+    with pytest.raises(UpstreamParseError, match="next_frame_id"):
+        parse_summary_frame({"data": {"steps": [], "next_frame_id": True, "finish_reason": ""}})
 
 
 def test_check_payload_errors() -> None:
@@ -353,7 +350,7 @@ def test_check_payload_errors() -> None:
             _check_payload(payload)
 
 
-async def test_fetch_summary_no_progress_sets_truncated() -> None:
+async def test_fetch_summary_no_progress_raises() -> None:
     client = FakeSummaryClient(
         [
             {
@@ -366,12 +363,11 @@ async def test_fetch_summary_no_progress_sets_truncated() -> None:
         ]
     )
     session = AcademicSession(client, "q")  # type: ignore[arg-type]
-    summary, truncated, _, _ = await session.fetch_summary(timeout=5, poll_interval=0)
-    assert "Partial." in summary
-    assert truncated is True
+    with pytest.raises(UpstreamParseError, match="frame"):
+        await session.fetch_summary(timeout=5, poll_interval=0)
 
 
-async def test_fetch_summary_api_error_preserves_partial() -> None:
+async def test_fetch_summary_api_error_does_not_return_partial_success() -> None:
     client = FakeSummaryClient(
         [
             {
@@ -385,18 +381,17 @@ async def test_fetch_summary_api_error_preserves_partial() -> None:
         ]
     )
     session = AcademicSession(client, "q")  # type: ignore[arg-type]
-    summary, truncated, _, _ = await session.fetch_summary(timeout=5, poll_interval=0)
-    assert "First." in summary
-    assert truncated is True
+    with pytest.raises(UpstreamError, match="Academic API error 1: err"):
+        await session.fetch_summary(timeout=5, poll_interval=0)
 
 
 async def test_fetch_summary_hard_timeout() -> None:
     session = AcademicSession(SlowSummaryClient(), "q")  # type: ignore[arg-type]
     started = time.monotonic()
-    summary, truncated, _, _ = await session.fetch_summary(timeout=0.1)
+    with pytest.raises(UpstreamTimeoutError, match="summary") as error:
+        await session.fetch_summary(timeout=0.1)
     elapsed = time.monotonic() - started
-    assert summary == ""
-    assert truncated is True
+    assert isinstance(error.value.__cause__, TimeoutError)
     assert elapsed < 0.4
 
 
@@ -436,3 +431,167 @@ async def test_fetch_summary_finished() -> None:
     assert summary == "Done."
     assert truncated is False
     assert figures_omitted is False
+
+
+@pytest.mark.parametrize(
+    "parser,key", [(parse_sup, "sup_list"), (parse_sub_questions, "sub_queries")]
+)
+@pytest.mark.parametrize("payload", [{}, {"data": None}, {"data": []}, {"data": {}}])
+def test_academic_response_requires_data_and_result_list(parser, key, payload) -> None:
+    with pytest.raises(UpstreamParseError):
+        parser(payload)
+
+
+@pytest.mark.parametrize(
+    "parser,key", [(parse_sup, "sup_list"), (parse_sub_questions, "sub_queries")]
+)
+@pytest.mark.parametrize("value", [None, {}, "", 1])
+def test_academic_response_rejects_wrong_result_list_type(parser, key, value) -> None:
+    with pytest.raises(UpstreamParseError, match=key):
+        parser({"data": {key: value}})
+
+
+def test_explicit_empty_academic_results_are_valid() -> None:
+    assert parse_sup({"data": {"sup_list": []}}) == []
+    assert parse_sub_questions({"data": {"sub_queries": []}}) == []
+    assert (
+        parse_sub_questions({"data": {"sub_queries": [{"query": "q", "docs": []}]}})[0].papers == []
+    )
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        None,
+        {},
+        {"title": ""},
+        {"title": "Paper"},
+        {"title": ["Paper"], "url": "https://example.com/p"},
+        {"title": "Paper", "url": 42},
+    ],
+)
+def test_sup_rejects_invalid_paper(item) -> None:
+    with pytest.raises(UpstreamParseError):
+        parse_sup({"data": {"sup_list": [item]}})
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        None,
+        {},
+        {"query": "q"},
+        {"query": "q", "docs": {}},
+        {"query": "q", "docs": [None]},
+        {"query": "q", "docs": [{"url": "https://example.com/p"}]},
+    ],
+)
+def test_sub_questions_reject_invalid_question_or_docs(item) -> None:
+    with pytest.raises(UpstreamParseError):
+        parse_sub_questions({"data": {"sub_queries": [item]}})
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("authors", {}),
+        ("authors", [1]),
+        ("evidences", {}),
+        ("evidences", [None]),
+        ("journal_name", 12),
+    ],
+)
+def test_sup_rejects_wrong_metadata_types(field, value) -> None:
+    paper = {"title": "Paper", "url": "https://example.com/p", field: value}
+    with pytest.raises(UpstreamParseError, match=field):
+        parse_sup({"data": {"sup_list": [paper]}})
+
+
+def test_sup_invalid_integer_preserves_conversion_cause() -> None:
+    paper = {"title": "Paper", "url": "https://example.com/p", "id": "invalid"}
+    with pytest.raises(UpstreamParseError, match="id") as error:
+        parse_sup({"data": {"sup_list": [paper]}})
+    assert isinstance(error.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize(
+    "method,key", [("fetch_sup", "sup_list"), ("fetch_sub_questions", "sub_queries")]
+)
+async def test_session_keeps_full_successful_response(method, key) -> None:
+    payload = {"code": 0, "data": {key: [], "unmodeled": {"full": [1, 2, 3]}}, "trace": "trace-1"}
+    session = AcademicSession(FakeSummaryClient([payload]), "q")  # type: ignore[arg-type]
+    assert session.raw_sup is None
+    assert session.raw_sub_questions is None
+    assert await getattr(session, method)() == []
+    raw = session.raw_sup if method == "fetch_sup" else session.raw_sub_questions
+    assert raw == payload
+
+
+@pytest.mark.parametrize("method", ["fetch_sup", "fetch_sub_questions"])
+async def test_session_does_not_store_failed_api_response(method) -> None:
+    session = AcademicSession(FakeSummaryClient([{"code": 1, "msg": "unavailable"}]), "q")  # type: ignore[arg-type]
+    with pytest.raises(UpstreamError):
+        await getattr(session, method)()
+    assert session.raw_sup is None
+    assert session.raw_sub_questions is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        None,
+        [],
+        {},
+        {"steps": []},
+        {"steps": [], "next_frame_id": None},
+        {"steps": [], "next_frame_id": "1"},
+        {"steps": [], "next_frame_id": -2},
+        {"steps": [], "next_frame_id": 1.5},
+        {"steps": {}, "next_frame_id": -1},
+        {"steps": [None], "next_frame_id": -1},
+        {"steps": [{"step_text": 1}], "next_frame_id": -1},
+        {"steps": [], "finish_reason": "unexpected"},
+    ],
+)
+def test_summary_rejects_malformed_or_unknown_state(data) -> None:
+    with pytest.raises(UpstreamParseError):
+        parse_summary_frame({"data": data})
+
+
+async def test_summary_explicit_empty_completion_is_success() -> None:
+    client = FakeSummaryClient([{"data": {"steps": [], "finish_reason": "stop"}}])
+    session = AcademicSession(client, "q")  # type: ignore[arg-type]
+    assert await session.fetch_summary(timeout=1, poll_interval=0) == ("", False, 0, False)
+
+
+async def test_summary_keeps_full_checked_frames() -> None:
+    frames = [
+        {"data": {"steps": [{"step_text": "First"}], "next_frame_id": 1}, "extra": [1]},
+        {"data": {"steps": [], "next_frame_id": -1}, "extra": {"last": True}},
+    ]
+    session = AcademicSession(FakeSummaryClient(frames), "q")  # type: ignore[arg-type]
+    assert session.raw_summary_frames == []
+    await session.fetch_summary(timeout=1, poll_interval=0)
+    assert session.raw_summary_frames == frames
+
+
+async def test_summary_client_error_preserves_original_exception() -> None:
+    expected = UpstreamTimeoutError("upstream frame timed out")
+
+    class FailedClient:
+        async def post_json(self, *args, **kwargs):
+            raise expected
+
+    session = AcademicSession(FailedClient(), "q")  # type: ignore[arg-type]
+    with pytest.raises(UpstreamTimeoutError) as error:
+        await session.fetch_summary(timeout=1)
+    assert error.value is expected
+
+
+async def test_summary_poll_deadline_raises_instead_of_returning_partial() -> None:
+    client = FakeSummaryClient(
+        [{"data": {"steps": [{"step_text": "Partial"}], "next_frame_id": 1}}]
+    )
+    session = AcademicSession(client, "q")  # type: ignore[arg-type]
+    with pytest.raises(UpstreamTimeoutError, match="summary"):
+        await session.fetch_summary(timeout=0.02, poll_interval=0.1)

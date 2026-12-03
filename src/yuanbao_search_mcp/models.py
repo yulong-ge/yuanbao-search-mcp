@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -79,6 +79,7 @@ class AcademicSearchResult(BaseModel):
     summary_truncated: bool = False
     summary_char_count: int = 0
     warnings: list[str] = Field(default_factory=list)
+    source_data: dict[str, Any] | None = None
 
 
 class WebResult(BaseModel):
@@ -97,3 +98,33 @@ class WebSearchResult(BaseModel):
     results: list[WebResult] = Field(default_factory=list)
     related_queries: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    cards: list[dict[str, Any]] | None = None
+
+
+SearchTab = Literal["all", "gov", "media", "weixin_article", "xueshu", "weixin_video"]
+
+
+class CardSearchResult(BaseModel):
+    query: str
+    tab: SearchTab
+    search_url: str
+    count: int
+    card_types: list[str | None]
+    cards: list[dict[str, Any]]
+    parsed: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+
+
+class StructuredSearchResult(BaseModel):
+    query: str
+    kind: str
+    search_url: str
+    count: int
+    results: list[dict[str, Any]]
+
+
+class MediaSearchResult(BaseModel):
+    query: str
+    search_url: str
+    count: int
+    total_available: int
+    results: list[dict[str, Any]]

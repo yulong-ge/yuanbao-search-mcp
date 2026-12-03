@@ -1,0 +1,73 @@
+{
+  "searchList": {
+    "searchList": [
+      {
+        "docId": "9005_5d9fa3dbe49b659fbff88e4df686269e_0",
+        "index": 0,
+        "title": "AI人工智能图片",
+        "name": "84b76f054ceeccbb91e4564f3a2be499.jpg",
+        "width": 1024,
+        "height": 1024,
+        "thumbWidth": 1024,
+        "thumbHeight": 1024,
+        "publish_time": 1757557056,
+        "ch_site_name": "www.nipic.com",
+        "size": 357436,
+        "type": ".jpg",
+        "content_major": "ARTIFICIAL INTELLIGENCE机器人科技概念插画",
+        "gifpic": false,
+        "rank": 0.86651146,
+        "data_source": "sr_v2_common_origin_emb_recaller",
+        "grpdocs": [],
+        "tags": [
+          {
+            "name": "ARTIFICIAL INTELLIGENCE",
+            "sign": "919c160f"
+          },
+          {
+            "name": "机器人",
+            "sign": "5aa01273"
+          },
+          {
+            "name": "智能手机",
+            "sign": "4528d460"
+          },
+          {
+            "name": "笔记本电脑",
+            "sign": "fc20010c"
+          },
+          {
+            "name": "汽车",
+            "sign": "a33a0a73"
+          },
+          {
+            "name": "机械臂",
+            "sign": "dada9fca"
+          },
+          {
+            "name": "房屋",
+            "sign": "f013a436"
+          },
+          {
+            "name": "插画",
+            "sign": "f6f29d81"
+          },
+          {
+            "name": "人形机器人",
+            "sign": "59b1c8aa"
+          }
+        ],
+        "pic_safe_level": 127,
+        "is_qb_refined_rank": true,
+        "did": 1,
+        "scale": 1,
+        "imgTag": "",
+        "bgColor": "#f6eed2",
+        "sniff": "=sniff=",
+        "oriPicUrl": "https://images.example.org/artificial-intelligence.jpg",
+        "thumbUrl": "https://images.example.org/thumbnail.jpg",
+        "url": "https://example.org/article"
+      }
+    ]
+  }
+}

@@ -31,7 +31,7 @@ def server_params(**env_overrides: str) -> StdioServerParameters:
     )
 
 
-async def test_lists_four_tools() -> None:
+async def test_lists_all_tools() -> None:
     async with Client(server_params()) as client:
         tools = await client.list_tools()
         names = {tool.name for tool in tools.tools}
@@ -40,6 +40,13 @@ async def test_lists_four_tools() -> None:
             "yuanbao_read_weixin_article",
             "yuanbao_search_academic",
             "yuanbao_search_web",
+            "yuanbao_search_cards",
+            "yuanbao_search_structured",
+            "yuanbao_get_weather",
+            "yuanbao_get_stock_quotes",
+            "yuanbao_get_exchange_rate",
+            "yuanbao_search_images",
+            "yuanbao_search_videos",
         }
         for tool in tools.tools:
             assert tool.input_schema
@@ -47,6 +54,19 @@ async def test_lists_four_tools() -> None:
             assert tool.annotations is not None
             assert tool.annotations.read_only_hint is True
             assert tool.annotations.open_world_hint is True
+
+
+async def test_exposes_structured_data_tools() -> None:
+    async with Client(server_params()) as client:
+        tools = await client.list_tools()
+        names = {tool.name for tool in tools.tools}
+        assert {
+            "yuanbao_search_cards",
+            "yuanbao_get_weather",
+            "yuanbao_get_stock_quotes",
+            "yuanbao_get_exchange_rate",
+            "yuanbao_search_images",
+        } <= names
 
 
 async def test_invalid_article_url_returns_tool_error() -> None:

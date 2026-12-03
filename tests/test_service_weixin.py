@@ -5,6 +5,7 @@ import httpx
 import pytest
 import respx
 
+from yuanbao_search_mcp.client import UpstreamBlockedError, UpstreamParseError
 from yuanbao_search_mcp.service import YuanbaoService, filter_by_days
 
 
@@ -165,6 +166,47 @@ async def test_search_weixin_block_marker_in_results(settings) -> None:
         result = await service.search_weixin("环境异常")
         assert result.count == 1
         assert result.results[0].title == "环境异常与操作频繁测试"
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.parametrize(
+    ("html", "error"),
+    [
+        (
+            '<html><body><p>此验证码用于确认这些请求是您的正常行为而不是自动程序发出的，需要您协助验证。</p>'
+            '<form name="authform" method="POST" id="seccodeForm" action="/">'
+            '<div id="seccodeInput"></div></form>'
+            '<script src="https://captcha.gtimg.com/TCaptcha.js"></script></body></html>',
+            UpstreamBlockedError,
+        ),
+        ("<html><body>Unexpected upstream page</body></html>", UpstreamParseError),
+    ],
+)
+@respx.mock
+async def test_search_weixin_invalid_page_is_not_empty_success(settings, html, error) -> None:
+    respx.get("https://so.qq.com/isearch").mock(
+        return_value=httpx.Response(200, text=html)
+    )
+    service = YuanbaoService(settings)
+    try:
+        with pytest.raises(error):
+            await service.search_weixin("自进化")
+    finally:
+        await service.aclose()
+
+
+@respx.mock
+async def test_search_weixin_explicit_empty_cards(settings) -> None:
+    respx.get("https://so.qq.com/isearch").mock(
+        return_value=httpx.Response(200, text=_rsc_html([]))
+    )
+    service = YuanbaoService(settings)
+    try:
+        result = await service.search_weixin("no matching articles")
+        assert result.count == 0
+        assert result.total_available == 0
+        assert result.results == []
     finally:
         await service.aclose()
 
